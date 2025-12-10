@@ -1,0 +1,169 @@
+name: Deploy Application
+
+on:
+  push:
+    branches:
+      - dev
+
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        description: "Select Deployment Environment"
+        default: smc
+        options:
+          - smc
+          - tradesmart
+          - tradebulls
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    env:
+      AWS_REGION: ap-south-1
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Determine environment
+        id: env
+        run: |
+          ENV="${{ github.event.inputs.env || 'smc' }}"
+          echo "ENVIRONMENT=${ENV}" >> $GITHUB_OUTPUT
+
+      - name: Load environment config from JSON
+        id: config
+        run: |
+          ENV="${{ steps.env.outputs.ENVIRONMENT }}"
+          
+          # Check if envs.json exists
+          if [ ! -f ".deploy/envs.json" ]; then
+            echo "Error: .deploy/envs.json not found!"
+            exit 1
+          fi
+          
+          # Load common values (same for all brokers)
+          IMAGE_NAME=$(jq -r ".common.image_name" .deploy/envs.json)
+          REPO_NAME=$(jq -r ".common.repo_name" .deploy/envs.json)
+          CUSTOM_TRADE_URL=$(jq -r ".common.custom_trade_url" .deploy/envs.json)
+          QUEUE_NAME=$(jq -r ".common.queue_name" .deploy/envs.json)
+          REDIS_PORT=$(jq -r ".common.redis_port" .deploy/envs.json)
+          PORT=$(jq -r ".common.port" .deploy/envs.json)
+          COOKIE_DOMAIN=$(jq -r ".common.cookie_domain" .deploy/envs.json)
+          
+          # Load broker-specific values (different per broker)
+          AWS_ACCOUNT_ID=$(jq -r ".${ENV}.aws_account_id" .deploy/envs.json)
+          AWS_ACCESS_KEY_ID=$(jq -r ".${ENV}.aws_access_key_id" .deploy/envs.json)
+          AWS_SECRET_ACCESS_KEY=$(jq -r ".${ENV}.aws_secret_access_key" .deploy/envs.json)
+          REDIS_HOST=$(jq -r ".${ENV}.redis_host" .deploy/envs.json)
+          REDIS_PASSWORD=$(jq -r ".${ENV}.redis_password" .deploy/envs.json)
+          DATABASE_URL=$(jq -r ".${ENV}.db_url" .deploy/envs.json)
+          EC2_INSTANCE_ID=$(jq -r ".${ENV}.ec2_instance_id" .deploy/envs.json)
+          BASE_URL=$(jq -r ".${ENV}.base_url" .deploy/envs.json)
+          
+          # Export all as outputs
+          echo "AWS_ACCOUNT_ID=${AWS_ACCOUNT_ID}" >> $GITHUB_OUTPUT
+          echo "AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}" >> $GITHUB_OUTPUT
+          echo "AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}" >> $GITHUB_OUTPUT
+          echo "REDIS_HOST=${REDIS_HOST}" >> $GITHUB_OUTPUT
+          echo "REDIS_PASSWORD=${REDIS_PASSWORD}" >> $GITHUB_OUTPUT
+          echo "DATABASE_URL=${DATABASE_URL}" >> $GITHUB_OUTPUT
+          echo "EC2_INSTANCE_ID=${EC2_INSTANCE_ID}" >> $GITHUB_OUTPUT
+          echo "BASE_URL=${BASE_URL}" >> $GITHUB_OUTPUT
+          echo "IMAGE_NAME=${IMAGE_NAME}" >> $GITHUB_OUTPUT
+          echo "REPO_NAME=${REPO_NAME}" >> $GITHUB_OUTPUT
+          echo "CUSTOM_TRADE_URL=${CUSTOM_TRADE_URL}" >> $GITHUB_OUTPUT
+          echo "QUEUE_NAME=${QUEUE_NAME}" >> $GITHUB_OUTPUT
+          echo "REDIS_PORT=${REDIS_PORT}" >> $GITHUB_OUTPUT
+          echo "PORT=${PORT}" >> $GITHUB_OUTPUT
+          echo "COOKIE_DOMAIN=${COOKIE_DOMAIN}" >> $GITHUB_OUTPUT
+
+      - name: Load secrets dynamically (fallback if JSON missing)
+        id: secrets
+        if: steps.config.outcome == 'failure'
+        run: |
+          ENV="${{ steps.env.outputs.ENVIRONMENT }}"
+          ENV_UPPER=$(echo "${ENV}" | tr '[:lower:]' '[:upper:]')
+          
+          echo "AWS_ACCOUNT_ID=${{ secrets['AWS_ACCOUNT_ID_' + ENV_UPPER] }}" >> $GITHUB_OUTPUT
+          echo "AWS_ACCESS_KEY_ID=${{ secrets['AWS_ACCESS_KEY_ID_' + ENV_UPPER] }}" >> $GITHUB_OUTPUT
+          echo "AWS_SECRET_ACCESS_KEY=${{ secrets['AWS_SECRET_ACCESS_KEY_' + ENV_UPPER] }}" >> $GITHUB_OUTPUT
+          echo "REPO_NAME=${{ secrets['REPO_NAME_' + ENV_UPPER] }}" >> $GITHUB_OUTPUT
+          echo "IMAGE_NAME=${{ secrets['IMAGE_NAME_' + ENV_UPPER] }}" >> $GITHUB_OUTPUT
+          echo "DATABASE_URL=${{ secrets['DATABASE_URL_' + ENV_UPPER] }}" >> $GITHUB_OUTPUT
+          echo "REDIS_HOST=${{ secrets['REDIS_HOST_' + ENV_UPPER] }}" >> $GITHUB_OUTPUT
+          echo "REDIS_PASSWORD=${{ secrets['REDIS_PASSWORD_' + ENV_UPPER] }}" >> $GITHUB_OUTPUT
+          echo "CUSTOM_TRADE_URL=${{ secrets['CUSTOM_TRADE_URL_' + ENV_UPPER] }}" >> $GITHUB_OUTPUT
+          echo "EC2_INSTANCE_ID=${{ secrets['EC2_INSTANCE_ID_' + ENV_UPPER] }}" >> $GITHUB_OUTPUT
+          echo "BASE_URL=${{ secrets['BASE_URL_' + ENV_UPPER] }}" >> $GITHUB_OUTPUT
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ steps.config.outputs.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ steps.config.outputs.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Create .env file
+        run: |
+          cat > .env << EOF
+          AWS_REGION=${{ env.AWS_REGION }}
+          ENVIRONMENT=${{ steps.env.outputs.ENVIRONMENT }}
+
+          BASE_URL=${{ steps.config.outputs.BASE_URL }}
+
+          REDIS_HOST=${{ steps.config.outputs.REDIS_HOST }}
+          REDIS_PASSWORD=${{ steps.config.outputs.REDIS_PASSWORD }}
+          REDIS_PORT=${{ steps.config.outputs.REDIS_PORT }}
+
+          DATABASE_URL=${{ steps.config.outputs.DATABASE_URL }}
+
+          SQS_BACKTEST_URL=https://sqs.${{ env.AWS_REGION }}.amazonaws.com/${{ steps.config.outputs.AWS_ACCOUNT_ID }}/client-backtest-queue
+          SQS_AI_URL=https://sqs.${{ env.AWS_REGION }}.amazonaws.com/${{ steps.config.outputs.AWS_ACCOUNT_ID }}/client-prompt-queue
+          SQS_USER_LOGS_URL=https://sqs.${{ env.AWS_REGION }}.amazonaws.com/${{ steps.config.outputs.AWS_ACCOUNT_ID }}/client-logs-queue
+
+          CUSTOM_TRADE_URL=${{ steps.config.outputs.CUSTOM_TRADE_URL }}
+
+          ACCESS_TOKEN_SECRET=${{ secrets.ACCESS_TOKEN_SECRET }}
+          REFRESH_TOKEN_SECRET=${{ secrets.REFRESH_TOKEN_SECRET }}
+
+          TOKEN=${{ secrets.TOKEN }}
+          PORT=${{ steps.config.outputs.PORT }}
+
+          COOKIE_DOMAIN=${{ steps.config.outputs.COOKIE_DOMAIN }}
+          EOF
+
+      - name: Build Docker image
+        run: |
+          docker buildx build --platform linux/arm64 --load -t ${{ steps.config.outputs.IMAGE_NAME }}:latest .
+
+      - name: Tag and push Docker image
+        run: |
+          ECR_URI=${{ steps.config.outputs.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ steps.config.outputs.REPO_NAME }}
+          docker tag ${{ steps.config.outputs.IMAGE_NAME }}:latest ${ECR_URI}:latest
+          docker push ${ECR_URI}:latest
+
+      - name: Deploy to EC2 via SSM
+        run: |
+          ECR_URI=${{ steps.config.outputs.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ steps.config.outputs.REPO_NAME }}
+          
+          aws ssm send-command \
+            --instance-ids "${{ steps.config.outputs.EC2_INSTANCE_ID }}" \
+            --document-name "AWS-RunShellScript" \
+            --parameters "commands=[
+              'aws ecr get-login-password --region ${{ env.AWS_REGION }} | docker login --username AWS --password-stdin ${{ steps.config.outputs.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com',
+              'docker pull ${ECR_URI}:latest',
+              'docker stop apt-backend-node || true',
+              'docker rm apt-backend-node || true',
+              'docker run -d --name apt-backend-node --restart unless-stopped -p 3000:3000 ${ECR_URI}:latest',
+              'docker ps'
+            ]" \
+            --region ${{ env.AWS_REGION }}
